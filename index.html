@@ -191,6 +191,7 @@ const SETTING_GROUPS = [
     { k: 'maxEnemies',   n: 'Max on screen',     min: 100, max: 1500, step: 50, d: 600, f: 'n' },
   ]},
   { g: 'Feel', open: true, items: [
+    { k: 'sound',        n: 'Sound volume (M)',  min: 0,   max: 1,   step: .05, d: .6, f: '%' },
     { k: 'shake',        n: 'Screen shake',      min: 0,   max: 3,   step: .1,  d: 1, f: 'x' },
     { k: 'particles',    n: 'Particles',         min: 0,   max: 3,   step: .1,  d: 1, f: 'x' },
     { k: 'dmgNumbers',   n: 'Damage numbers',    toggle: true, d: true },
@@ -210,6 +211,7 @@ for (const grp of SETTING_GROUPS) for (const it of grp.items) S[it.k] = it.d;
 function fmtSetting(it, v) {
   if (it.f === 'x') return v.toFixed(2) + '×';
   if (it.f === '+') return '+' + v;
+  if (it.f === '%') return Math.round(v * 100) + '%';
   return String(v);
 }
 function setSetting(k, v, fromUI) {
@@ -599,6 +601,95 @@ function updateCamera(dt, tx, ty, snap) {
   cam.sx = (Math.random() * 2 - 1) * m; cam.sy = (Math.random() * 2 - 1) * m;
 }
 
+/* ============================ 4b. SOUND ============================== */
+// Every effect is synthesised here once, into short buffers, then played back with a little pitch variation.
+// SFX: name -> [seconds, volume, shortest gap between two plays (s), pitch spread, sample(t, noise, k)] ; t in seconds, k = t / length.
+const wav = (f, t) => Math.sin(TAU * f * t);
+const sweep = (a, b, r, t) => Math.sin(TAU * (b * t + (a - b) * (1 - Math.exp(-t * r)) / r));   // glides from a Hz to b Hz
+const soft = x => x / (1 + Math.abs(x));
+const SFX = {
+  shoot:  [.09, .17, .055, .10, (t, n) => (sweep(1150, 320, 38, t) + .3 * sweep(2300, 640, 38, t)) * Math.exp(-t * 42) + n * .25 * Math.exp(-t * 160)],
+  hit:    [.05, .13, .045, .16, (t, n, k, lp) => (lp * 1.5 + wav(420, t) * .5) * Math.exp(-t * 95)],
+  crit:   [.12, .20, .07,  .06, (t, n) => (wav(1320, t) + .6 * wav(1980, t)) * Math.exp(-t * 34) * .6 + n * .4 * Math.exp(-t * 120)],
+  kill:   [.13, .24, .04,  .16, (t, n, k, lp) => sweep(520, 110, 30, t) * Math.exp(-t * 26) + lp * 1.2 * Math.exp(-t * 48)],
+  big:    [.55, .55, .12,  .05, (t, n, k, lp) => soft(2.4 * sweep(190, 38, 11, t) * Math.exp(-t * 6) + lp * 2.2 * Math.exp(-t * 9))],
+  boom:   [.26, .24, .06,  .14, (t, n, k, lp) => soft(1.8 * sweep(210, 55, 20, t) * Math.exp(-t * 13) + lp * 2 * Math.exp(-t * 18))],
+  wave:   [.42, .42, .14,  .05, (t, n, k, lp) => sweep(240, 60, 9, t) * Math.exp(-t * 8) * .9 + lp * 1.5 * Math.sin(Math.PI * Math.min(1, k * 1.5)) * Math.exp(-t * 6)],
+  zap:    [.17, .22, .08,  .10, (t, n) => soft(3 * wav(1700 - 6200 * t + 480 * Math.sign(wav(95, t)), t)) * Math.exp(-t * 20) * .7 + n * .35 * Math.exp(-t * 34)],
+  gem:    [.12, .13, .035, 0,   (t) => (wav(880, t) + .35 * wav(1760, t)) * Math.exp(-t * 30)],
+  power:  [.40, .32, .15,  0,   (t) => (wav(t < .09 ? 660 : t < .18 ? 880 : 1320, t) + .3 * wav(t < .09 ? 1320 : t < .18 ? 1760 : 2640, t)) * Math.exp(-(t % .09 + Math.max(0, t - .27)) * 9) * (1 - k01(t, .4))],
+  level:  [.75, .38, .20,  0,   (t) => { let v = 0; for (let i = 0; i < 4; i++) { const u = t - i * .075; if (u > 0) v += (wav([523.25, 659.25, 783.99, 1046.5][i], u) + .3 * wav([523.25, 659.25, 783.99, 1046.5][i] * 2, u)) * Math.exp(-u * 7) * .5; } return v; }],
+  pick:   [.30, .34, .10,  0,   (t) => (wav(587.33, t) + wav(880, t) + .4 * wav(1174.66, t)) * Math.exp(-t * 13) * .5],
+  hurt:   [.28, .50, .20,  .04, (t, n, k, lp) => soft(3 * sweep(300, 80, 14, t)) * Math.exp(-t * 11) + lp * Math.exp(-t * 22)],
+  elite:  [.55, .30, .50,  0,   (t) => soft(2.2 * wav((t % .27) < .13 ? 196 : 261.63, t)) * (1 - k01(t, .55)) * .8],
+  die:    [1.1, .55, .50,  0,   (t, n, k, lp) => soft(2.6 * sweep(420, 34, 3.6, t)) * Math.exp(-t * 2.6) + lp * 1.4 * Math.exp(-t * 5)],
+};
+function k01(t, d) { return Math.min(1, t / d); }
+const MAX_VOICES = 22;
+let AC = null, master = null, sfxBuf = null, voices = 0, gemRun = 0, gemAt = 0, lastVol = .6, sfxSeed = 7;
+const sfxLast = {};
+const sfxRnd = () => (sfxSeed = (sfxSeed * 16807) % 2147483647) / 2147483647;         // its own dice, so sound never changes how a run plays out
+function renderSfx(rate) {
+  const out = {};
+  for (const name in SFX) {
+    const [dur, , , , fn] = SFX[name], n = Math.ceil(dur * rate), a = new Float32Array(n);
+    let lp = 0;
+    for (let i = 0; i < n; i++) {
+      const nz = sfxRnd() * 2 - 1; lp += (nz - lp) * .16;                             // lp: the same noise with the hiss taken off
+      a[i] = fn(i / rate, nz, i / n, lp) * Math.min(1, i / (rate * .0015), (n - i) / (rate * .006));
+    }
+    out[name] = a;
+  }
+  return out;
+}
+// Browsers only allow sound after a tap or a key, so every gesture tries to start (or revive) it.
+function wakeSound() {
+  try {
+    if (!AC) {
+      const C = window.AudioContext || window.webkitAudioContext;
+      if (!C) return;
+      AC = new C();
+      master = AC.createGain(); master.gain.value = S.sound;
+      const squash = AC.createDynamicsCompressor();                                    // keeps a screen full of explosions from clipping
+      squash.threshold.value = -16; squash.ratio.value = 8; squash.attack.value = .003; squash.release.value = .14;
+      master.connect(squash); squash.connect(AC.destination);
+      const raw = renderSfx(AC.sampleRate); sfxBuf = {};
+      for (const k in raw) { const b = AC.createBuffer(1, raw[k].length, AC.sampleRate); b.getChannelData(0).set(raw[k]); sfxBuf[k] = b; }
+    }
+    if (AC.state !== 'running' && !document.hidden) { const p = AC.resume(); if (p && p.catch) p.catch(() => {}); }
+  } catch (_) { AC = null; }
+}
+for (const t of ['pointerdown', 'pointerup', 'touchend', 'keydown', 'click']) window.addEventListener(t, wakeSound, { capture: true, passive: true });
+document.addEventListener('visibilitychange', () => { if (AC) { try { const p = document.hidden ? AC.suspend() : AC.resume(); if (p && p.catch) p.catch(() => {}); } catch (_) {} } });
+settingHooks.sound = () => { if (S.sound > 0) lastVol = S.sound; if (master) master.gain.setTargetAtTime(S.sound, AC.currentTime, .02); };
+function sfx(name, pitch, x, vol) {
+  if (S.sound <= 0) return;
+  if (sfx.log) sfx.log(name, pitch, x, vol);                                           // hook for automated tests and recordings
+  if (!AC || !sfxBuf || AC.state !== 'running') return;
+  const d = SFX[name], now = AC.currentTime;
+  if (now - (sfxLast[name] || -1) < d[2]) return;                                      // hundreds of hits a second become a steady patter, not a wall of noise
+  if (voices >= MAX_VOICES && d[1] < .3) return;                                       // small sounds give way when the mix is full
+  sfxLast[name] = now;
+  const src = AC.createBufferSource(), g = AC.createGain();
+  src.buffer = sfxBuf[name];
+  src.playbackRate.value = (pitch || 1) * (1 + (sfxRnd() * 2 - 1) * d[3]);
+  g.gain.value = d[1] * (vol === undefined ? 1 : vol);
+  src.connect(g);
+  if (x !== undefined && AC.createStereoPanner) { const p = AC.createStereoPanner(); p.pan.value = clamp((x - player.x) / (VW * .5), -1, 1) * .6; g.connect(p); p.connect(master); }
+  else g.connect(master);
+  voices++; src.onended = () => { voices--; };
+  src.start();
+}
+// Gems picked up in a row climb a scale, so a big harvest sounds like one.
+const GEM_SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
+function gemSound() {
+  if (G.time - gemAt > .55 || G.time < gemAt) gemRun = 0;
+  if (G.time - gemAt < SFX.gem[2] && G.time >= gemAt && gemRun) return;
+  gemAt = G.time;
+  sfx('gem', Math.pow(2, GEM_SCALE[Math.min(gemRun, GEM_SCALE.length - 1)] / 12));
+  gemRun++;
+}
+
 /* ============================ 5. SPATIAL GRID ======================== */
 // Hash grid over the enemy list, rebuilt once per step. Lets every weapon ask
 // "which enemies are near this point" without scanning all of them.
@@ -886,7 +977,7 @@ function spawnRing() {
   // ...and a bomb planted on the side farthest from the exit: leave safely, or go deeper and blow the ring apart
   const d = Math.min(rx, ry) * .5;
   dropGem(player.x - Math.cos(gap) * d, player.y - Math.sin(gap) * d, 0, 3);
-  banner('SURROUNDED', '#ff4d5e');
+  banner('SURROUNDED', '#ff4d5e'); sfx('elite', .8);
 }
 let packX = 0, packY = 0;
 function spawnDartPack(mirror) {
@@ -905,7 +996,7 @@ function spawnElite() {
   const def = G.diff < 150 ? ET.mite : pick([ET.mite, ET.brute, ET.split]);
   edgePoint(70, true);
   spawnEnemy(def, EP.x, EP.y, true);
-  banner('ELITE', '#ffffff');
+  banner('ELITE', '#ffffff'); sfx('elite');
 }
 // The tide: every 45 s the spawn rate swells, crests, then ebbs. The crest brings a set-piece;
 // the ebb is the moment to turn around and harvest.
@@ -1043,6 +1134,7 @@ function hurtEnemy(e, dmg, nx, ny, kb, noCrit) {
     if (n && n.owner === e.uid && n.t < .25) { n.val += dmg; n.t = Math.min(n.t, .04); if (crit) { n.kind = DN_CRIT; n.sc = .34; } }   // rapid hits merge into one number
     else { const m = dmgNumber(e.x, e.y - e.r - 8, dmg, crit ? DN_CRIT : DN_WHITE, crit); if (m) { m.owner = e.uid; e.dn = m; } }
   }
+  if (e.hp > 0) sfx(crit ? 'crit' : 'hit', undefined, e.x);
   if (e.hp <= 0) killEnemy(e, nx, ny);
   else burst(e.x, e.y, crit ? 5 : 1.4, crit ? C_GOLD : C_WHITE, 150, .22, 3, nx, ny, 1.3);
 }
@@ -1054,6 +1146,7 @@ function killEnemy(e, nx, ny) {
   burst(e.x, e.y, big ? 14 : 2, C_WHITE, 170, .25, 3);
   ring(e.x, e.y, e.r * .5, e.r * (big ? 3.6 : 2.3), big ? .42 : .2, d.fill, big ? 6 : 3);
   addShake(big ? .6 : .03 + e.r * .0022);
+  sfx(big ? 'big' : 'kill', big ? 1 : clamp(13 / e.r, .6, 1.5), e.x);   // bigger bodies pop lower
   if (big) {
     hitStop(.09);
     for (let i = 0; i < 8; i++) dropGem(e.x + rnd(-18, 18), e.y + rnd(-18, 18), 5, 0);
@@ -1086,7 +1179,7 @@ function hurtPlayer(dmg, nx, ny) {
   dmg *= dmgScale();
   player.hp -= dmg / S.playerHealth;
   player.iframe = .5;
-  G.hurtFlash = 1; addShake(.55); hitStop(.07);
+  G.hurtFlash = 1; addShake(.55); hitStop(.07); sfx('hurt');
   dmgNumber(player.x, player.y - 26, dmg, DN_HURT, true);
   burst(player.x, player.y, 14, C_RED, 260, .4, 5);
   if (lv.shell) {
@@ -1099,7 +1192,7 @@ function hurtPlayer(dmg, nx, ny) {
 }
 function die() {
   player.hp = 0;
-  G.state = 'dying'; G.deadT = 0;
+  G.state = 'dying'; G.deadT = 0; sfx('die');
   burst(player.x, player.y, 70, C_CYAN, 460, .9, 6);
   burst(player.x, player.y, 34, C_WHITE, 300, .7, 5);
   ring(player.x, player.y, 10, 190, .6, '#5fe3ff', 8);
@@ -1116,6 +1209,7 @@ function updateBlasts(dt) {
     blastGen = b.gen || 0; SRC = b.src || 'blast';
     ring(b.x, b.y, b.r * .3, b.r, .24, b.col, 4);
     burst(b.x, b.y, 5, b.pc, 230, .3, 4);
+    if (b.dmg > 0) sfx('boom', clamp(70 / b.r, .6, 1.5), b.x);
     const n = queryCircle(b.x, b.y, b.r, Q2);
     for (let k = 0; k < n; k++) {
       const e = Q2[k];
@@ -1195,6 +1289,7 @@ function updatePulse(dt, L) {
     burst(px + Math.cos(a) * 14, py + Math.sin(a) * 14, 1.5 + 1.5 * lv.overclock, C_CYAN, 130 + 30 * lv.overclock, .16, 3, Math.cos(a), Math.sin(a), .9);   // Overclock shows as a hotter muzzle flash
   }
   player.kick = .08;
+  sfx('shoot');
   wp.pulseT += L.cd;
   if (wp.pulseT < 0) wp.pulseT = 0;
 }
@@ -1254,7 +1349,7 @@ function updateHalo(dt, L) {
 }
 function emitWave(R, dmg, slow, delay) {
   waves.push({ x: player.x, y: player.y, R, dmg, slow, delay, t: 0, hit: new Set(), live: delay <= 0 });   // hit: enemies this ring has already struck
-  if (delay <= 0) addShake(.16);
+  if (delay <= 0) { addShake(.16); sfx('wave'); }
 }
 function updateWave(dt, L) {
   const R = L.R * AREA();
@@ -1270,7 +1365,7 @@ function updateWaves(dt) {
   SRC = 'wave';
   for (let i = waves.length - 1; i >= 0; i--) {
     const w = waves[i];
-    if (w.delay > 0) { w.delay -= dt; if (w.delay > 0) continue; w.x = player.x; w.y = player.y; w.live = true; addShake(.12); }
+    if (w.delay > 0) { w.delay -= dt; if (w.delay > 0) continue; w.x = player.x; w.y = player.y; w.live = true; addShake(.12); sfx('wave', 1.2, undefined, .6); }
     w.t += dt;
     const k = Math.min(1, w.t / WAVE_DUR), r = w.R * (1 - (1 - k) * (1 - k));
     w.r = r;
@@ -1309,7 +1404,7 @@ function updateSpark(dt, L) {
       cx = ex; cy = ey; range = 150 * a;
     }
   }
-  if (any) { wp.sparkT = L.cd; addShake(.05); }
+  if (any) { wp.sparkT = L.cd; addShake(.05); sfx('zap'); }
   else wp.sparkT = .08;
 }
 const TRAIL_LIFE = [0, 1.8, 2.6];
@@ -1411,13 +1506,14 @@ function dropGem(x, y, val, kind) {
 function gainLevel() {
   G.level++; G.pendingLv++; G.xpNeed = xpFor(G.level);
   player.hp = Math.min(maxHpBase(), player.hp + maxHpBase() * .08);       // every level patches you up a little
+  sfx('level');
   ring(player.x, player.y, 12, 150, .5, '#ffe14d', 6);
   burst(player.x, player.y, 26, C_GOLD, 330, .6, 5);
   addShake(.22);
 }
 function nuke() {
   SRC = 'bomb';
-  G.flash = 1; addShake(1); hitStop(.12);
+  G.flash = 1; addShake(1); hitStop(.12); sfx('big', .7);
   const reach = Math.max(VW, VH) * .75, base = 40 * hpScale() * S.enemyHealth;
   ring(player.x, player.y, 20, reach, .7, '#ffffff', 10);
   ring(player.x, player.y, 10, reach * .7, .55, '#ffe14d', 6);
@@ -1432,14 +1528,14 @@ function nuke() {
 }
 function collect(g) {
   if (g.kind === 0) {
-    G.xp += g.val * S.xpGain; G.xpPulse = 1; player.pop = .14;
+    G.xp += g.val * S.xpGain; G.xpPulse = 1; player.pop = .14; gemSound();
     burst(player.x, player.y, g.val >= 5 ? 5 : 1.3, C_GOLD, 110, .28, 3);
     while (G.xp >= G.xpNeed) { G.xp -= G.xpNeed; gainLevel(); }
-  } else if (g.kind === 1) { heal(.3); }
+  } else if (g.kind === 1) { heal(.3); sfx('power'); }
   else if (g.kind === 2) {
     for (let i = 0; i < gems.length; i++) if (!gems[i].mag) { gems[i].mag = true; gems[i].ms = -120; }
     ring(player.x, player.y, 20, Math.max(VW, VH) * .6, .6, '#5fe3ff', 5);
-    banner('VACUUM', '#5fe3ff');
+    banner('VACUUM', '#5fe3ff'); sfx('power', 1.2);
   } else { nuke(); }
 }
 function updateGems(dt) {
@@ -1914,7 +2010,7 @@ function openLevelUp() {
 }
 function choose(i) {
   if (G.state !== 'levelup' || performance.now() < lockUntil || !choices[i]) return;
-  applyUpgrade(choices[i]);
+  applyUpgrade(choices[i]); sfx('pick');
   G.pendingLv--; G.picks++;
   if (G.pendingLv > 0) { openLevelUp(); return; }
   elLv.classList.remove('show');
@@ -1978,6 +2074,7 @@ onResized = measurePanel;
 
 onKeyAction = e => {
   const c = e.code;
+  if (c === 'KeyM') { setSetting('sound', S.sound > 0 ? 0 : lastVol, false); return; }
   if (G.state === 'levelup') {
     const n = choices.length;
     if (c === 'Digit1' || c === 'Numpad1') choose(0);
@@ -2090,7 +2187,7 @@ function frame(now) {
 }
 
 // Small handle for the console and for automated playtests.
-window.__game = { S, setSetting, resetSettings, player, enemies, gems, lv, st, keys, move, blasts, choose, newGame, step, setPaused, rollChoices, applyUpgrade, upgrades: UPG_BY_ID,
+window.__game = { sfx, renderSfx, SFX, get audio() { return { state: AC && AC.state, voices }; }, S, setSetting, resetSettings, player, enemies, gems, lv, st, keys, move, blasts, choose, newGame, step, setPaused, rollChoices, applyUpgrade, upgrades: UPG_BY_ID,
   get G() { return G; }, get choices() { return choices; }, get paused() { return paused; }, get view() { return { W, H, VW, VH, VS, DPR }; } };
 
 resize();
